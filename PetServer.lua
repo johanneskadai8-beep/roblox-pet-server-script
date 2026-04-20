@@ -1,4 +1,6 @@
---// Services
+-- handles equipped pets: spawning them, making them follow the player,
+-- and picking up coins nearby
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ServerStorage = game:GetService("ServerStorage")
@@ -6,46 +8,27 @@ local RunService = game:GetService("RunService")
 local CollectionService = game:GetService("CollectionService")
 local TweenService = game:GetService("TweenService")
 
---// Modules / folders
 local PetData = require(ReplicatedStorage:WaitForChild("PetData"))
 local PetsFolder = ServerStorage:WaitForChild("Pets")
 
---// Remote events
--- RemoteEvents are used here because they are meant for communication
--- between the client and server.
 local Events = ReplicatedStorage:WaitForChild("PetSystemEvents")
 local CoinCollectedEvent = Events:WaitForChild("CoinCollected")
 local EquipPetEvent = Events:WaitForChild("EquipPet")
 local UnequipPetEvent = Events:WaitForChild("UnequipPet")
 local SyncOwnedPets = Events:WaitForChild("SyncOwnedPets")
 
--- This appears to be another event used elsewhere in the project.
+-- fired by other systems when a coin gets removed from the world
 local CoinRemovedBE = ReplicatedStorage:WaitForChild("CoinRemoved", 10)
 
---[[
-	playerState format:
-	playerState[userId] = {
-		pets = {
-			{
-				petId = "...",
-				model = Model,
-				petInfo = table,
-				currentCF = CFrame,
-				bobPhase = number,
-				claimedCoin = Instance | nil,
-			}
-		},
-		loop = RBXScriptConnection | nil
-	}
-]]
+-- playerState[userId] = { pets = { ... }, loop = connection }
+-- each pet entry holds its id, model, cached info, the cframe we're
+-- currently lerping, a random bob offset, and whichever coin it's chasing
 local playerState = {}
 
---// Utility: safely get saved data for a player
 local function getPlayerData(player)
 	return _G.PlayerData and _G.PlayerData[player.UserId]
 end
 
---// Utility: move a pet model by setting its PrimaryPart CFrame
 local function moveModel(model, cf)
 	local root = model and model.PrimaryPart
 	if root then
@@ -53,8 +36,6 @@ local function moveModel(model, cf)
 	end
 end
 
---// Clone a pet model from ServerStorage
--- ServerStorage is correct here because pet templates should stay on the server.
 local function clonePet(petId)
 	local template = PetsFolder:FindFirstChild(petId)
 	if not template then
@@ -64,10 +45,10 @@ local function clonePet(petId)
 
 	local clone = template:Clone()
 
-	-- Prepare parts for follower-style movement.
+	-- unanchor everything except the primary part so we can drive the
+	-- whole model from one cframe, and turn off collisions + shadows
 	for _, obj in ipairs(clone:GetDescendants()) do
 		if obj:IsA("BasePart") then
-			-- Only the PrimaryPart stays anchored so the model can be moved by CFrame.
 			obj.Anchored = (obj == clone.PrimaryPart)
 			obj.CanCollide = false
 			obj.CastShadow = false
@@ -77,7 +58,8 @@ local function clonePet(petId)
 	return clone
 end
 
---// Calculate where a pet should stand in formation behind the player
+-- figures out where the pet in `slot` should sit behind the player,
+-- spread across an arc so they fan out instead of stacking
 local function formationCF(hrpCF, slot, total, bob)
 	local RADIUS = 4.5
 	local ARC_DEGREES = 70
@@ -93,11 +75,9 @@ local function formationCF(hrpCF, slot, total, bob)
 	)
 end
 
---// Assign nearby coins to idle pets
+-- hands out nearby coins to whichever pets aren't already chasing one
 local function assignCoins(pets, playerPos)
 	local maxRadius = 0
-
-	-- Find the largest collection radius among the equipped pets.
 	for _, entry in ipairs(pets) do
 		if entry.petInfo and entry.petInfo.CollectRadius then
 			if entry.petInfo.CollectRadius > maxRadius then
@@ -107,8 +87,6 @@ local function assignCoins(pets, playerPos)
 	end
 
 	local activePets = {}
-
-	-- Only use valid spawned pets.
 	for _, entry in ipairs(pets) do
 		if entry.model and entry.model.Parent then
 			table.insert(activePets, entry)
@@ -119,7 +97,7 @@ local function assignCoins(pets, playerPos)
 		return
 	end
 
-	-- Clear claims to coins that were already collected or removed.
+	-- drop stale claims (coin got eaten or deleted since last tick)
 	for _, entry in ipairs(activePets) do
 		local claimed = entry.claimedCoin
 		if claimed and (claimed.Name == "Coin_Collected" or not claimed.Parent) then
@@ -127,21 +105,18 @@ local function assignCoins(pets, playerPos)
 		end
 	end
 
-	-- Track which coins are already taken by another pet.
-	local alreadyClaimed = {}
+	local taken = {}
 	for _, entry in ipairs(activePets) do
 		if entry.claimedCoin then
-			alreadyClaimed[entry.claimedCoin] = true
+			taken[entry.claimedCoin] = true
 		end
 	end
 
-	-- CollectionService is appropriate here because coins are being grouped by tag.
 	for _, coin in ipairs(CollectionService:GetTagged("Coin")) do
 		if coin.Name == "Coin_Collected" then
 			continue
 		end
-
-		if alreadyClaimed[coin] then
+		if taken[coin] then
 			continue
 		end
 
@@ -154,30 +129,32 @@ local function assignCoins(pets, playerPos)
 			continue
 		end
 
-		local idlePets = {}
+		-- gather whoever's free right now and pick one at random so the
+		-- same pet doesn't always get the coin
+		local idle = {}
 		for _, entry in ipairs(activePets) do
 			if not entry.claimedCoin then
-				table.insert(idlePets, entry)
+				table.insert(idle, entry)
 			end
 		end
 
-		if #idlePets == 0 then
+		if #idle == 0 then
 			break
 		end
 
-		local chosenPet = idlePets[math.random(1, #idlePets)]
-		chosenPet.claimedCoin = coin
-		alreadyClaimed[coin] = true
+		local chosen = idle[math.random(1, #idle)]
+		chosen.claimedCoin = coin
+		taken[coin] = true
 	end
 end
 
---// Handle a pet collecting a coin
 local function collectCoin(coin, petModel, player)
 	if not coin or not coin.Parent or not petModel or not petModel.PrimaryPart then
 		return
 	end
 
-	-- Mark this coin so no other pet tries to collect it.
+	-- rename first so nothing else tries to claim this coin while the
+	-- tween is still playing
 	coin.Name = "Coin_Collected"
 
 	local petPos = petModel.PrimaryPart.Position
@@ -196,7 +173,6 @@ local function collectCoin(coin, petModel, player)
 			coinsValue.Value += 5
 		end
 
-		-- FireClient is correct because the server is informing one specific client.
 		CoinCollectedEvent:FireClient(player, 5)
 
 		if CoinRemovedBE then
@@ -208,7 +184,8 @@ local function collectCoin(coin, petModel, player)
 		end
 	end
 
-	-- Tween visual parts of the coin toward the pet.
+	-- wait for the disc tween to finish before awarding, so the visual
+	-- and the currency bump line up
 	if disc then
 		local discTween = TweenService:Create(disc, tweenInfo, goal)
 		discTween:Play()
@@ -226,7 +203,6 @@ local function collectCoin(coin, petModel, player)
 	end
 end
 
---// Clean up all pets and the movement loop for a player
 local function stopAllPets(userId)
 	local state = playerState[userId]
 	if not state then
@@ -247,7 +223,6 @@ local function stopAllPets(userId)
 	playerState[userId] = nil
 end
 
---// Start or restart the follow / collect loop for one player
 local function startLoop(player)
 	local userId = player.UserId
 	local state = playerState[userId]
@@ -260,7 +235,6 @@ local function startLoop(player)
 		state.loop = nil
 	end
 
-	-- Heartbeat is appropriate for continuous server-side movement updates.
 	state.loop = RunService.Heartbeat:Connect(function(dt)
 		if not player.Parent then
 			stopAllPets(userId)
@@ -285,6 +259,7 @@ local function startLoop(player)
 		end
 
 		local now = os.clock()
+		-- framerate-independent lerp factor, roughly "catch up 10x per second"
 		local alpha = 1 - math.exp(-10 * dt)
 
 		assignCoins(state.pets, hrp.Position)
@@ -307,9 +282,11 @@ local function startLoop(player)
 					local direction = coinPos - petPos
 
 					if direction.Magnitude > 0.1 then
+						-- hover slightly above the coin and face it
 						local hoverPos = coinPos + Vector3.new(0, 1.2, 0)
 						targetCF = CFrame.new(hoverPos, hoverPos + direction.Unit)
 
+						-- close enough, eat it and fall back into formation
 						if (coinPos - petPos).Magnitude < 2.5 then
 							entry.claimedCoin = nil
 							collectCoin(coin, entry.model, player)
@@ -319,6 +296,7 @@ local function startLoop(player)
 						targetCF = formationCF(hrp.CFrame, i, totalPets, bob)
 					end
 				else
+					-- coin somehow has no disc, abandon it
 					entry.claimedCoin = nil
 					targetCF = formationCF(hrp.CFrame, i, totalPets, bob)
 				end
@@ -333,7 +311,6 @@ local function startLoop(player)
 	end)
 end
 
---// Spawn one equipped pet for a player
 local function spawnPet(player, petId)
 	local petInfo = PetData.GetPetById(petId)
 	if not petInfo then
@@ -357,7 +334,7 @@ local function spawnPet(player, petId)
 
 	local state = playerState[player.UserId]
 
-	-- Prevent duplicate equips of the same pet.
+	-- don't double-equip the same pet
 	for _, entry in ipairs(state.pets) do
 		if entry.petId == petId then
 			return
@@ -389,7 +366,6 @@ local function spawnPet(player, petId)
 	print("[PetServer] Spawned", petId, "slot", slot, "for", player.Name)
 end
 
---// Unequip one pet for a player
 local function unequipPet(player, petId)
 	local state = playerState[player.UserId]
 	if not state then
@@ -404,7 +380,7 @@ local function unequipPet(player, petId)
 
 			table.remove(state.pets, i)
 
-			-- Restart loop so formation updates cleanly after a pet is removed.
+			-- kick the loop so the remaining pets re-space themselves
 			if #state.pets > 0 then
 				startLoop(player)
 			else
@@ -420,20 +396,13 @@ local function unequipPet(player, petId)
 	end
 end
 
---[[
-	Server-to-server communication:
-	BindableEvents are meant for scripts on the same side (server/server or client/client),
-	not client/server communication.
-
-	If another SERVER script needs to request a pet spawn, it can use this BindableEvent.
-]]
+-- lets other server scripts request a spawn without touching playerState directly
 local SpawnBindable = Instance.new("BindableEvent")
 SpawnBindable.Name = "SpawnPetBindable"
 SpawnBindable.Parent = script
 SpawnBindable.Event:Connect(spawnPet)
 
--- These globals appear to be hooks used by other systems in the game.
--- task.defer is used so the caller is not blocked and the spawn happens safely.
+-- hooks the inventory/shop systems call into
 _G.OnPetEquipped = function(player, petId)
 	task.defer(spawnPet, player, petId)
 end
@@ -442,14 +411,13 @@ _G.OnPetUnequipped = function(player, petId)
 	task.defer(unequipPet, player, petId)
 end
 
---// Client requests to equip a pet
 EquipPetEvent.OnServerEvent:Connect(function(player, petId)
 	local data = getPlayerData(player)
 	if not data then
 		return
 	end
 
-	-- Security check: only allow equipping pets the player actually owns.
+	-- make sure the client actually owns this pet before equipping
 	if not table.find(data.OwnedPets, petId) then
 		return
 	end
@@ -457,14 +425,12 @@ EquipPetEvent.OnServerEvent:Connect(function(player, petId)
 	spawnPet(player, petId)
 end)
 
---// Client requests to unequip a pet
 UnequipPetEvent.OnServerEvent:Connect(function(player, petId)
 	local data = getPlayerData(player)
 	if not data then
 		return
 	end
 
-	-- Security check: only allow unequipping pets the player actually owns.
 	if not table.find(data.OwnedPets, petId) then
 		return
 	end
@@ -472,9 +438,9 @@ UnequipPetEvent.OnServerEvent:Connect(function(player, petId)
 	unequipPet(player, petId)
 end)
 
---// Set up character-related behavior for a player
 local function connectCharacterSpawn(player)
-	-- Send the player's owned pet list to the client once data is available.
+	-- player data loads async, so wait for it before syncing to client.
+	-- bail after ~5s if it never shows up
 	task.defer(function()
 		local data
 		local tries = 0
@@ -498,7 +464,7 @@ local function connectCharacterSpawn(player)
 			return
 		end
 
-		-- Remove old pets from previous character, then respawn owned pets.
+		-- old pets were tied to the previous character's hrp, wipe and respawn
 		stopAllPets(player.UserId)
 
 		for _, petId in ipairs(data.OwnedPets) do
@@ -507,13 +473,11 @@ local function connectCharacterSpawn(player)
 	end)
 end
 
---// Existing players
 Players.PlayerAdded:Connect(connectCharacterSpawn)
 for _, player in ipairs(Players:GetPlayers()) do
 	connectCharacterSpawn(player)
 end
 
---// Cleanup when players leave
 Players.PlayerRemoving:Connect(function(player)
 	stopAllPets(player.UserId)
 end)
